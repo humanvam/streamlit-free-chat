@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 虚拟环境
+.venv/
+venv/
+
+# Streamlit 密钥
+.streamlit/secrets.toml
+
+# 本地数据 / 笔记 / 日志
+data/
+notes.md
+*.log
+
+/PROJECT_PLAN.md
+
+# IDE
+.idea/
+
+# 环境变量
+.env
+.env.*
+
+# 系统文件
+.DS_Store
+Thumbs.db
