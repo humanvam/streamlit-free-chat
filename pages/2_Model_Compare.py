@@ -1,0 +1,122 @@
+import queue
+import threading
+from contextlib import closing
+from time import monotonic
+
+import streamlit as st
+
+import ofm
+
+st.set_page_config(page_title="模型对比", page_icon="⚖️", layout="wide")
+st.title("多模型对比")
+
+
+def compare(models, question, client):
+    events = queue.Queue()
+    stop = threading.Event()
+
+    def worker(mid):
+        start = monotonic()
+        try:
+            stream = ofm.stream_chat(mid, [{"role": "user", "content": question}],
+                                     client=client, stop_event=stop)
+            with closing(stream):
+                for piece in stream:
+                    if stop.is_set():
+                        return
+                    events.put((mid, "text", piece, monotonic() - start))
+            events.put((mid, "done", "", monotonic() - start))
+        except Exception as exc:
+            events.put((mid, "error", ofm.friendly_error(exc), monotonic() - start))
+
+    results, slots, buffers = {}, {}, {}
+    next_paint = dict.fromkeys(models, 0.0)
+    for col, mid in zip(st.columns(len(models)), models):
+        col.caption(mid)
+        slots[mid] = col.empty()
+        slots[mid].caption("等待首字…")
+        buffers[mid] = []
+        results[mid] = {"first": None, "total": None, "error": ""}
+
+    pending = set(models)
+    deadline = monotonic() + 120
+    try:
+        for mid in models:
+            threading.Thread(target=worker, args=(mid,), daemon=True).start()
+        while pending:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            try:
+                mid, kind, value, elapsed = events.get(timeout=min(0.2, remaining))
+            except queue.Empty:
+                continue
+            row = results[mid]
+            if kind == "text":
+                if row["first"] is None:
+                    row["first"] = elapsed
+                buffers[mid].append(value)
+                now = monotonic()
+                if now >= next_paint[mid]:
+                    slots[mid].markdown("".join(buffers[mid]) + "▌")
+                    next_paint[mid] = now + 0.08
+            else:
+                pending.remove(mid)
+                row["total"] = elapsed
+                row["error"] = value
+                if kind == "error":
+                    slots[mid].error(value)
+                elif buffers[mid]:
+                    slots[mid].markdown("".join(buffers[mid]))
+    finally:
+        stop.set()
+    for mid, row in results.items():
+        row["text"] = "".join(buffers[mid])
+        if mid in pending:
+            row["error"] = "已达到 120 秒，页面停止等待。"
+        elif not row["error"] and not row["text"].strip():
+            row["error"] = "模型没有返回正文。"
+    return results
+
+
+catalog = ofm.list_models(force=st.sidebar.button("刷新模型"))
+if not catalog["ok"]:
+    st.error(catalog["msg"])
+rows = catalog["rows"]
+labels = {r["id"]: f"[{'免费' if r['free'] else '可能需 Key'}] {r['id']}" for r in rows}
+with st.form("compare"):
+    models = st.multiselect("选择 2–4 个模型", list(labels), default=[r["id"] for r in rows if r["free"]][:3],
+                            max_selections=4, format_func=labels.__getitem__)
+    question = st.text_area("同一个问题", "用三句话解释什么是 RAG").strip()
+    run = st.form_submit_button("开始对比", disabled=len(rows) < 2)
+if len(rows) < 2 and catalog["ok"]:
+    st.info("清单至少需要两个模型才能进行对比。")
+if run:
+    if len(models) < 2 or not question:
+        st.warning("请选择至少两个模型并输入问题。")
+    else:
+        try:
+            client = ofm.get_client(required=True)
+        except Exception as exc:
+            st.error(ofm.friendly_error(exc))
+        else:
+            live = st.empty()
+            with live.container():
+                results = compare(models, question, client)
+            live.empty()
+            st.session_state.comparison = (question, results)
+
+if saved := st.session_state.get("comparison"):
+    last_question, results = saved
+    st.caption(f"上次对比 · {last_question}")
+    for col, (mid, row) in zip(st.columns(len(results)), results.items()):
+        col.caption(mid)
+        if row["text"].strip():
+            if row["error"]:
+                col.caption("已收到的部分正文")
+            col.markdown(row["text"])
+        if row["error"]:
+            col.warning(row["error"])
+        first = "—" if row["first"] is None else f"{row['first']:.2f} s"
+        total = "—" if row["total"] is None else f"{row['total']:.2f} s"
+        col.caption(f"首字 {first} · 总耗时 {total}")
