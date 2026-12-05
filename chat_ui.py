@@ -4,7 +4,7 @@ from time import monotonic
 
 import streamlit as st
 
-import ofm
+import model_client
 
 
 # 边接收边显示；出错或空正文返回 None，调用方据此决定是否保存。
@@ -14,7 +14,7 @@ def stream_answer(model, messages, temperature):
     pieces = []
     next_paint = 0.0
     try:
-        with closing(ofm.stream_chat(model, messages, temperature)) as stream:
+        with closing(model_client.stream_chat(model, messages, temperature)) as stream:
             for piece in stream:
                 pieces.append(piece)
                 # 限制刷新频率，避免每个小片段都重绘页面。
@@ -23,7 +23,7 @@ def stream_answer(model, messages, temperature):
                     slot.markdown("".join(pieces) + "▌")
                     next_paint = now + 0.08
     except Exception as exc:
-        slot.error(ofm.friendly_error(exc))
+        slot.error(model_client.friendly_error(exc))
         return None
     answer = "".join(pieces)
     if not answer.strip():
@@ -39,7 +39,7 @@ def chat_turn(history, model, prompt, temperature=0.7):
     with st.chat_message("user"):
         st.markdown(prompt)
     with st.chat_message("assistant"):
-        answer = stream_answer(model, ofm.trim_messages([*history, user]), temperature)
+        answer = stream_answer(model, model_client.trim_messages([*history, user]), temperature)
     if answer is None:
         return False
     history.extend([user, {"role": "assistant", "content": answer, "model": model}])

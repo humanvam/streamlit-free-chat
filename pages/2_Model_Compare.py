@@ -6,7 +6,7 @@ from time import monotonic
 
 import streamlit as st
 
-import ofm
+import model_client
 
 st.set_page_config(page_title="模型对比", page_icon="⚖️", layout="wide")
 st.title("多模型对比")
@@ -20,7 +20,7 @@ def compare(models, question, client):
     def worker(mid):
         start = monotonic()
         try:
-            stream = ofm.stream_chat(mid, [{"role": "user", "content": question}],
+            stream = model_client.stream_chat(mid, [{"role": "user", "content": question}],
                                      client=client, stop_event=stop)
             with closing(stream):
                 for piece in stream:
@@ -31,7 +31,7 @@ def compare(models, question, client):
             events.put((mid, "done", "", monotonic() - start))
         except Exception as exc:
             # 一个模型失败不能影响其他列。
-            events.put((mid, "error", ofm.friendly_error(exc), monotonic() - start))
+            events.put((mid, "error", model_client.friendly_error(exc), monotonic() - start))
 
     # 每个模型保留结果、占位区域和已收到的文字片段。
     results, slots, buffers = {}, {}, {}
@@ -88,7 +88,7 @@ def compare(models, question, client):
 
 
 # 模型清单决定可选项；至少两个模型才能对比。
-catalog = ofm.list_models(force=st.sidebar.button("刷新模型"))
+catalog = model_client.list_models(force=st.sidebar.button("刷新模型"))
 if not catalog["ok"]:
     st.error(catalog["msg"])
 rows = catalog["rows"]
@@ -106,9 +106,9 @@ if run:
         st.warning("请选择至少两个模型并输入问题。")
     else:
         try:
-            client = ofm.get_client(required=True)
+            client = model_client.get_client(required=True)
         except Exception as exc:
-            st.error(ofm.friendly_error(exc))
+            st.error(model_client.friendly_error(exc))
         else:
             live = st.empty()
             with live.container():

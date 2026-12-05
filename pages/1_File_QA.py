@@ -5,7 +5,7 @@ from hashlib import sha256
 import streamlit as st
 
 import chat_ui
-import ofm
+import model_client
 
 st.set_page_config(page_title="文件问答", page_icon="📄")
 st.title("文件问答")
@@ -32,7 +32,7 @@ def decode_text(raw):
 
 
 # 页面只接受文本文件；大小限制在读取内容之前检查。
-model = ofm.model_selector("file", force=st.sidebar.button("刷新模型"))
+model = model_client.model_selector("file", force=st.sidebar.button("刷新模型"))
 file = st.file_uploader("上传 TXT 或 Markdown（最大 2 MiB）", type=["txt", "md"])
 if file is None:
     st.info("上传文件后即可提问。")

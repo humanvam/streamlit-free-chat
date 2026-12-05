@@ -8,9 +8,6 @@ __pycache__/
 .venv/
 venv/
 
-# Streamlit 密钥
-.streamlit/secrets.toml
-
 # 本地数据 / 笔记 / 日志
 data/
 notes.md

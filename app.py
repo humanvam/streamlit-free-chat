@@ -2,24 +2,26 @@
 import streamlit as st
 
 import chat_ui
-import ofm
+import model_client
 
 st.set_page_config(page_title="Free Chat", page_icon="💬", layout="wide")
 st.title("多模型聊天")
-# 配置不完整时不继续请求网关。
-cfg = ofm.get_config()
+# 检查配置，配置不完整时不继续请求网关
+cfg = model_client.get_config()
 if not cfg["ok"]:
     st.error(cfg["msg"])
     st.stop()
 
-# 侧边栏：刷新会同时清掉健康检查和模型清单的缓存。
+# 侧边栏：目录检查负责刷新缓存，模型选择器直接复用结果。
 refresh = st.sidebar.button("刷新状态与模型")
-state = ofm.health(force=refresh)
+state = model_client.health(force=refresh)  # 点击刷新时重新读取 Kilo /models
 if state["ok"]:
-    st.sidebar.caption(f"网关在线 · {state['ms']} ms · {cfg['base_url']}")
+    label = "Kilo 目录可读取（缓存最多 5 分钟）"
+    st.sidebar.caption(f"{label} · 上次检查 {state['ms']} ms · {cfg['base_url']}")
 else:
     st.sidebar.warning(state["msg"])
-model = ofm.model_selector("chat", force=refresh)
+model = model_client.model_selector("chat")  # 获取模型清单并选择模型
+st.sidebar.caption("目录可读取不代表模型一定能回答；免费池内容可能被上游记录。")
 temperature = st.sidebar.slider("temperature", 0.0, 1.0, 0.7, 0.05)
 # 历史放在 session_state 中，页面重跑后仍然保留。
 history = st.session_state.setdefault("messages", [])

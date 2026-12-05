@@ -10,7 +10,7 @@ import streamlit_feedback
 from streamlit.testing.v1 import AppTest
 
 import feedback_store as store
-import ofm
+import model_client
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -18,11 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 # 统一替换队列：页面只看到固定的两个免费模型和健康状态。
 @pytest.fixture
 def gateway(monkeypatch):
-    rows = ofm.classify_models([{"id": "A-free"}, {"id": "B-free"}])
-    monkeypatch.setattr(ofm, "get_config", lambda: {"ok": True, "base_url": "http://localhost:9/v1"})
-    monkeypatch.setattr(ofm, "list_models", lambda **kw: {"ok": True, "rows": rows, "msg": ""})
-    monkeypatch.setattr(ofm, "health", lambda **kw: {"ok": True, "ms": 4, "msg": ""})
-    monkeypatch.setattr(ofm, "get_client", lambda **kw: pytest.fail("意外请求真实客户端"))
+    rows = [{"id": mid, "owned_by": "kilo", "free": True} for mid in ("A-free", "B-free")]
+    monkeypatch.setattr(model_client, "get_config", lambda: {
+        "ok": True, "base_url": "https://local.test/api/v1", "msg": "",
+    })
+    monkeypatch.setattr(model_client, "list_models", lambda **kw: {"ok": True, "rows": rows, "msg": ""})
+    monkeypatch.setattr(model_client, "health", lambda **kw: {"ok": True, "ms": 4, "msg": ""})
+    monkeypatch.setattr(model_client, "get_client", lambda **kw: pytest.fail("意外请求真实客户端"))
 
 
 # 启动指定页面；每个测试都从全新的 session 开始。
@@ -30,11 +32,11 @@ def page(name):
     return AppTest.from_file(str(ROOT / name), default_timeout=10).run()
 
 
-# 配置缺失时页面只显示错误，不抛异常。
-def test_missing_config(monkeypatch):
-    monkeypatch.setattr(ofm, "get_config", lambda: {"ok": False, "msg": "缺少 OFM 配置"})
+# 配置无效时页面只显示错误，不抛异常。
+def test_invalid_config(monkeypatch):
+    monkeypatch.setattr(model_client, "get_config", lambda: {"ok": False, "msg": "KILO_BASE_URL 无效"})
     app = page("app.py")
-    assert not app.exception and "缺少 OFM 配置" in app.error[0].value
+    assert not app.exception and "KILO_BASE_URL 无效" in app.error[0].value
 
 
 # 中途报错不写历史；完整回答才写入，并测试模型搜索无结果时禁用输入。
@@ -45,7 +47,7 @@ def test_chat_commits_only_complete_turns(gateway, monkeypatch):
             raise RuntimeError("HTTP 429")
         yield "第二段"
 
-    monkeypatch.setattr(ofm, "stream_chat", stream)
+    monkeypatch.setattr(model_client, "stream_chat", stream)
     app = page("app.py")
     app.chat_input[0].set_value("中断").run()
     assert not app.exception and any("429" in e.value for e in app.error)
@@ -72,7 +74,7 @@ def test_file_question_limits_and_encoding(gateway, monkeypatch):
         requests.append(messages[-1]["content"])
         yield "文件回答"
 
-    monkeypatch.setattr(ofm, "stream_chat", stream)
+    monkeypatch.setattr(model_client, "stream_chat", stream)
     app = page("pages/1_File_QA.py")
     assert any("12000" in item.value for item in app.warning)
     question = next(item for item in app.text_input if item.label == "你的问题")
@@ -102,7 +104,7 @@ def test_file_submits_bom_text(gateway, monkeypatch, codec, bom):
         sent.append(messages[-1]["content"])
         yield "周三"
 
-    monkeypatch.setattr(ofm, "stream_chat", stream)
+    monkeypatch.setattr(model_client, "stream_chat", stream)
     app = page("pages/1_File_QA.py")
     next(item for item in app.text_input if item.label == "你的问题").set_value("日期")
     next(b for b in app.button if b.label == "提问").click().run()
@@ -120,7 +122,7 @@ def test_file_failure_preserves_answer_only_for_same_source(gateway, monkeypatch
             raise RuntimeError("HTTP 429")
         yield "上次的答案"
 
-    monkeypatch.setattr(ofm, "stream_chat", stream)
+    monkeypatch.setattr(model_client, "stream_chat", stream)
     app = page("pages/1_File_QA.py")
     for question in ("初问", "再问"):
         next(i for i in app.text_input if i.label == "你的问题").set_value(question)
@@ -141,7 +143,7 @@ def test_file_failure_preserves_answer_only_for_same_source(gateway, monkeypatch
 def test_compare_starts_together_and_isolates_errors(gateway, monkeypatch):
     barrier = threading.Barrier(2, timeout=4)
     client = object()
-    monkeypatch.setattr(ofm, "get_client", lambda **kw: client)
+    monkeypatch.setattr(model_client, "get_client", lambda **kw: client)
 
     def stream(model, messages, **kwargs):
         assert kwargs["client"] is client
@@ -150,7 +152,7 @@ def test_compare_starts_together_and_isolates_errors(gateway, monkeypatch):
             raise RuntimeError("HTTP 503")
         yield "对比回答"
 
-    monkeypatch.setattr(ofm, "stream_chat", stream)
+    monkeypatch.setattr(model_client, "stream_chat", stream)
     app = page("pages/2_Model_Compare.py")
     next(b for b in app.button if b.label == "开始对比").click().run()
     assert not app.exception
@@ -166,7 +168,7 @@ def test_feedback_retry_keeps_original_model(gateway, monkeypatch, tmp_path):
         yield "回答"
 
     votes = {}
-    monkeypatch.setattr(ofm, "stream_chat", stream)
+    monkeypatch.setattr(model_client, "stream_chat", stream)
     monkeypatch.setattr(streamlit_feedback, "streamlit_feedback", lambda *a, key, **kw: votes.pop(key, None))
     blocked = tmp_path / "blocked"
     blocked.touch()

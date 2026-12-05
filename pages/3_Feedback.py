@@ -4,7 +4,7 @@ from streamlit_feedback import streamlit_feedback
 
 import chat_ui
 import feedback_store
-import ofm
+import model_client
 
 st.set_page_config(page_title="聊天反馈", page_icon="👍")
 st.title("聊天反馈")
@@ -12,7 +12,7 @@ st.caption("提交评价后，问题、回答、模型和评价保存在本机 d
 # 反馈页有独立历史；round_id 用来重置每轮的评价控件。
 history = st.session_state.setdefault("fb_messages", [])
 round_id = st.session_state.setdefault("feedback_round", 0)
-model = ofm.model_selector("feedback", force=st.sidebar.button("刷新模型"))
+model = model_client.model_selector("feedback", force=st.sidebar.button("刷新模型"))
 if st.sidebar.button("清空对话"):
     history.clear()
     round_id += 1

@@ -1,10 +1,9 @@
-# 环境自检脚本：检查依赖、Node/Bun、配置和 OFM 网关是否可用。
-import shutil
+# 环境自检脚本：检查 Python 依赖、Kilo 地址和云端目录。
 import sys
 from importlib.util import find_spec
 from pathlib import Path
 
-# 让脚本在项目根目录外运行时也能导入 ofm。
+# 让脚本在项目根目录外运行时也能导入 model_client。
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -12,25 +11,24 @@ sys.path.insert(0, str(ROOT))
 # 逐项检查，任何一项失败都返回非零退出码。
 def main():
     print("Python", sys.version.split()[0], sys.executable)
-    missing = [name for name in ("streamlit", "openai", "httpx", "streamlit_feedback", "pytest")
+    missing = [name for name in ("streamlit", "httpx", "streamlit_feedback")
                if find_spec(name) is None]
     if missing:
         print("缺少依赖", ", ".join(missing))
         return 1
-    import ofm
+    import model_client
 
-    print("Node", shutil.which("node") or "未在 PATH 中找到")
-    print("Bun", shutil.which("bun") or "未在 PATH 中找到（OpenCode 车道需要）")
-    # 先确认配置完整，再请求真实网关。
-    cfg = ofm.get_config()
+    # 先确认地址合法，再请求 Kilo 目录。
+    cfg = model_client.get_config()
     if not cfg["ok"]:
         print(cfg["msg"])
         return 1
-    state = ofm.health(force=True)
+    state = model_client.health(force=True)
     if not state["ok"]:
         print(state["msg"])
         return 1
-    print(f"网关存活 {cfg['base_url']} · {state['ms']} ms")
+    print(f"接口检查通过 {cfg['base_url']} · {state['ms']} ms")
+    print("这只验证目录，不代表模型推理通过。")
     return 0
 
 
