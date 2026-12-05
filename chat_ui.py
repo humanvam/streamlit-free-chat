@@ -1,3 +1,4 @@
+# 聊天界面复用层：负责流式显示，以及“回答完整后才写入历史”。
 from contextlib import closing
 from time import monotonic
 
@@ -6,6 +7,7 @@ import streamlit as st
 import ofm
 
 
+# 边接收边显示；出错或空正文返回 None，调用方据此决定是否保存。
 def stream_answer(model, messages, temperature):
     slot = st.empty()
     slot.caption("等待模型返回首字…")
@@ -15,6 +17,7 @@ def stream_answer(model, messages, temperature):
         with closing(ofm.stream_chat(model, messages, temperature)) as stream:
             for piece in stream:
                 pieces.append(piece)
+                # 限制刷新频率，避免每个小片段都重绘页面。
                 now = monotonic()
                 if now >= next_paint:
                     slot.markdown("".join(pieces) + "▌")
@@ -30,6 +33,7 @@ def stream_answer(model, messages, temperature):
     return answer
 
 
+# 完成一轮对话：成功才把用户和助手消息一起写进历史。
 def chat_turn(history, model, prompt, temperature=0.7):
     user = {"role": "user", "content": prompt}
     with st.chat_message("user"):

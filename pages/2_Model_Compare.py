@@ -1,3 +1,4 @@
+# 多模型对比页：同一问题并发请求，各列独立显示文字、错误和耗时。
 import queue
 import threading
 from contextlib import closing
@@ -11,6 +12,7 @@ st.set_page_config(page_title="模型对比", page_icon="⚖️", layout="wide")
 st.title("多模型对比")
 
 
+# 每个模型一个线程；主线程只从队列取事件，避免并发更新界面。
 def compare(models, question, client):
     events = queue.Queue()
     stop = threading.Event()
@@ -24,11 +26,14 @@ def compare(models, question, client):
                 for piece in stream:
                     if stop.is_set():
                         return
+                    # 每段文字都带上从开始到现在的耗时。
                     events.put((mid, "text", piece, monotonic() - start))
             events.put((mid, "done", "", monotonic() - start))
         except Exception as exc:
+            # 一个模型失败不能影响其他列。
             events.put((mid, "error", ofm.friendly_error(exc), monotonic() - start))
 
+    # 每个模型保留结果、占位区域和已收到的文字片段。
     results, slots, buffers = {}, {}, {}
     next_paint = dict.fromkeys(models, 0.0)
     for col, mid in zip(st.columns(len(models)), models):
@@ -38,11 +43,13 @@ def compare(models, question, client):
         buffers[mid] = []
         results[mid] = {"first": None, "total": None, "error": ""}
 
+    # pending 记录还没结束的模型；总等待时间最多 120 秒。
     pending = set(models)
     deadline = monotonic() + 120
     try:
         for mid in models:
             threading.Thread(target=worker, args=(mid,), daemon=True).start()
+        # 主线程持续消费队列，直到所有模型结束或到达截止时间。
         while pending:
             remaining = deadline - monotonic()
             if remaining <= 0:
@@ -70,6 +77,7 @@ def compare(models, question, client):
                     slots[mid].markdown("".join(buffers[mid]))
     finally:
         stop.set()
+    # 收尾：超时和空正文都转成可显示的错误说明。
     for mid, row in results.items():
         row["text"] = "".join(buffers[mid])
         if mid in pending:
@@ -79,6 +87,7 @@ def compare(models, question, client):
     return results
 
 
+# 模型清单决定可选项；至少两个模型才能对比。
 catalog = ofm.list_models(force=st.sidebar.button("刷新模型"))
 if not catalog["ok"]:
     st.error(catalog["msg"])
@@ -91,6 +100,7 @@ with st.form("compare"):
     run = st.form_submit_button("开始对比", disabled=len(rows) < 2)
 if len(rows) < 2 and catalog["ok"]:
     st.info("清单至少需要两个模型才能进行对比。")
+# 提交后先取客户端，再交给 compare 创建线程。
 if run:
     if len(models) < 2 or not question:
         st.warning("请选择至少两个模型并输入问题。")
@@ -106,6 +116,7 @@ if run:
             live.empty()
             st.session_state.comparison = (question, results)
 
+# 页面重跑后从 session_state 恢复上次对比结果。
 if saved := st.session_state.get("comparison"):
     last_question, results = saved
     st.caption(f"上次对比 · {last_question}")

@@ -1,3 +1,4 @@
+# 本机反馈存储：每条评价写成一行 JSON，读取时只保留最近 20 条。
 import json
 from collections import deque
 from datetime import datetime, timezone
@@ -5,9 +6,11 @@ from pathlib import Path
 from threading import Lock
 
 PATH = Path(__file__).resolve().parent / "data" / "feedback.jsonl"
+# Streamlit 单进程内串行写入，避免同一时刻追加两行时交错。
 _lock = Lock()
 
 
+# 追加一条评价；如果上次写入没换行，先补一个换行再写。
 def append_feedback(model, question, answer, rating):
     row = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "model": model,
            "question": question, "answer": answer, "score": rating["score"], "text": rating.get("text")}
@@ -22,6 +25,7 @@ def append_feedback(model, question, answer, rating):
             log.write(line)
 
 
+# 读取最近 20 条有效记录；坏行直接跳过，不影响其他反馈。
 def recent():
     rows = deque(maxlen=20)
     with _lock:

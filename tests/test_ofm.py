@@ -1,3 +1,4 @@
+# 共享层单元测试：配置、健康检查、模型清单、消息裁剪、流解析和错误翻译。
 import json
 from threading import Event
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from openai import OpenAI
 import ofm
 
 
+# 环境变量优先于 secrets；两者都没有时配置失败。
 def test_config_priority_and_missing(monkeypatch):
     monkeypatch.setattr(ofm, "_read_secrets", lambda: {})
     monkeypatch.delenv("OFM_BASE_URL", raising=False)
@@ -22,6 +24,7 @@ def test_config_priority_and_missing(monkeypatch):
     assert ofm.get_config()["api_key"] == "file-test"
 
 
+# 首次失败不缓存；不同地址/Key 的模型清单互相隔离。
 def test_catalog_recovers_and_isolates_config(monkeypatch):
     calls = []
     cfg = {"ok": True, "base_url": "http://localhost:9/v1", "api_key": "A"}
@@ -52,6 +55,7 @@ def test_catalog_recovers_and_isolates_config(monkeypatch):
         ofm._catalog.clear()
 
 
+# 健康检查必须识别非 JSON、非 OFM 服务和失败状态。
 def test_health_validates_body_and_scopes_refresh(monkeypatch):
     cfg = {"ok": True, "base_url": "http://localhost:9/v1"}
     replies = iter([b"<html>hello</html>", b'{"ok":false}', b'{"ok":true,"service":"other"}',
@@ -78,6 +82,7 @@ def test_health_validates_body_and_scopes_refresh(monkeypatch):
         ofm._probe.clear()
 
 
+# 免费标记的边界、owned_by 规则、去重和无 id 记录。
 def test_labels_and_duplicates():
     rows = [{"id": mid} for mid in ("big-pickle", "deepseek-free", "vendor/free", "freedom-model", "big-pickle")]
     rows += [{"id": "plain", "owned_by": "opencode"}, {"id": "other", "owned_by": "not-kilo"}, {}]
@@ -86,6 +91,7 @@ def test_labels_and_duplicates():
     assert {r["id"] for r in out if r["free"]} == {"big-pickle", "deepseek-free", "vendor/free", "plain"}
 
 
+# 裁剪后要从 user 开始，不能留下孤立的 assistant 回复。
 def test_trim_starts_at_a_question():
     roles = ["system", "user", "assistant", "user", "assistant", "user"]
     history = [{"role": role, "content": str(i)} for i, role in enumerate(roles)]
@@ -93,6 +99,7 @@ def test_trim_starts_at_a_question():
     assert ofm.trim_messages(history, 0) == [history[0]]
 
 
+# 请求体只发送 role/content；提前关闭流也要释放连接。
 def test_sdk_payload_and_early_stream_close(monkeypatch):
     bodies = []
     closed = []
@@ -129,6 +136,7 @@ def test_sdk_payload_and_early_stream_close(monkeypatch):
     assert "max_tokens" not in bodies[0] and bodies[1]["max_tokens"] == 16
 
 
+# 流必须以 [DONE] 或 stop 结束；截断、过滤和错误都应失败。
 @pytest.mark.parametrize(("ending", "error"), [
     ("[DONE]", None), ('{"choices":[{"finish_reason":"stop","delta":{}}]}', None),
     ("", "提前结束"), ('{"choices":[{"finish_reason":"length"}]}', "输出上限"),
@@ -159,6 +167,7 @@ def test_stream_requires_completion(ending, error):
             assert list(stream) == []
 
 
+# 用户取消后不再读取下一段，并通过 close 释放响应。
 def test_cancel_on_heartbeat_releases_response():
     stop, closed = Event(), Event()
 
@@ -181,6 +190,7 @@ def test_cancel_on_heartbeat_releases_response():
         assert closed.is_set()
 
 
+# 非流式回复只要 finish_reason 不是正常结束就报错。
 def test_once_rejects_truncated_reply(monkeypatch):
     sdk = Mock()
     sdk.chat.completions.create.return_value.choices = [
@@ -190,6 +200,7 @@ def test_once_rejects_truncated_reply(monkeypatch):
         ofm.chat_once("m", [{"role": "user", "content": "q"}])
 
 
+# 异常链中的状态码和网络错误要翻成对应中文提示。
 @pytest.mark.parametrize(("error", "expected"), [
     (httpx.ReadTimeout("read"), "超时"), (ConnectionError(), "连不上"),
     (RuntimeError("Error code: 429"), "429"), (RuntimeError("HTTP 400"), "400"),

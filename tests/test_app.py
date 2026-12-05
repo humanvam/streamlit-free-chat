@@ -1,3 +1,4 @@
+# 页面集成测试：用 AppTest 跑真实页面，并用假网关隔离网络和外部状态。
 import json
 import threading
 from io import BytesIO
@@ -14,6 +15,7 @@ import ofm
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# 统一替换队列：页面只看到固定的两个免费模型和健康状态。
 @pytest.fixture
 def gateway(monkeypatch):
     rows = ofm.classify_models([{"id": "A-free"}, {"id": "B-free"}])
@@ -23,16 +25,19 @@ def gateway(monkeypatch):
     monkeypatch.setattr(ofm, "get_client", lambda **kw: pytest.fail("意外请求真实客户端"))
 
 
+# 启动指定页面；每个测试都从全新的 session 开始。
 def page(name):
     return AppTest.from_file(str(ROOT / name), default_timeout=10).run()
 
 
+# 配置缺失时页面只显示错误，不抛异常。
 def test_missing_config(monkeypatch):
     monkeypatch.setattr(ofm, "get_config", lambda: {"ok": False, "msg": "缺少 OFM 配置"})
     app = page("app.py")
     assert not app.exception and "缺少 OFM 配置" in app.error[0].value
 
 
+# 中途报错不写历史；完整回答才写入，并测试模型搜索无结果时禁用输入。
 def test_chat_commits_only_complete_turns(gateway, monkeypatch):
     def stream(model, messages, temperature):
         yield "第一段"
@@ -55,6 +60,7 @@ def test_chat_commits_only_complete_turns(gateway, monkeypatch):
     assert app.sidebar.selectbox[0].value == "B-free"
 
 
+# 文件页：GB18030 解码、12000 字截断、2 MiB 上限。
 def test_file_question_limits_and_encoding(gateway, monkeypatch):
     raw = ("资料" * 6001).encode("gb18030")
     upload = BytesIO(raw)
@@ -80,6 +86,7 @@ def test_file_question_limits_and_encoding(gateway, monkeypatch):
     assert any("超过" in e.value for e in app.error) and len(requests) == 1
 
 
+# 四种带 BOM 的 UTF-16/UTF-32 文件都要能正确读出正文。
 @pytest.mark.parametrize(("codec", "bom"), [
     ("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff"),
     ("utf-32-le", b"\xff\xfe\x00\x00"), ("utf-32-be", b"\x00\x00\xfe\xff"),
@@ -102,6 +109,7 @@ def test_file_submits_bom_text(gateway, monkeypatch, codec, bom):
     assert not app.exception and sent == [f"问题：日期\n\n资料：\n{document}"]
 
 
+# 同一文件同一模型才保留旧答案；换模型或文件内容变空都不复用。
 def test_file_failure_preserves_answer_only_for_same_source(gateway, monkeypatch):
     upload = BytesIO(b"first file")
     upload.size = len(upload.getvalue())
@@ -129,6 +137,7 @@ def test_file_failure_preserves_answer_only_for_same_source(gateway, monkeypatch
     assert all(b.label != "提问" for b in app.button)
 
 
+# 两个模型应同时开始；一个失败不影响另一个的结果。
 def test_compare_starts_together_and_isolates_errors(gateway, monkeypatch):
     barrier = threading.Barrier(2, timeout=4)
     client = object()
@@ -151,6 +160,7 @@ def test_compare_starts_together_and_isolates_errors(gateway, monkeypatch):
     assert "503" in results["B-free"]["error"]
 
 
+# 保存失败时保留待提交评分；重试成功后才真正落盘。
 def test_feedback_retry_keeps_original_model(gateway, monkeypatch, tmp_path):
     def stream(*args):
         yield "回答"
@@ -177,6 +187,7 @@ def test_feedback_retry_keeps_original_model(gateway, monkeypatch, tmp_path):
     assert (row["model"], row["question"], row["answer"], row["score"]) == ("A-free", "原问题", "回答", "👍")
 
 
+# 日志尾部有坏行时，新记录仍可追加，读取只返回最近 20 条。
 def test_feedback_log_survives_broken_tail(monkeypatch, tmp_path):
     log = tmp_path / "log.jsonl"
     monkeypatch.setattr(store, "PATH", log)

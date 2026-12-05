@@ -1,11 +1,14 @@
+# 真实网关冒烟：最多试 10 个免费模型，至少一个回 PONG 才算通过。
 import sys
 from pathlib import Path
 from time import perf_counter
 
+# 允许直接运行脚本而不依赖安装项目包。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ofm
 
 
+# 检查顺序：存活 → 模型清单 → 免费模型 → 最小聊天请求。
 def main():
     state = ofm.health(force=True)
     if not state["ok"]:
@@ -25,6 +28,7 @@ def main():
         except Exception as exc:
             result = ofm.friendly_error(exc)
         else:
+            # 只认精确的 PONG，忽略大小写和首尾空白。
             if reply.strip().casefold() == "pong":
                 result = "OK"
                 passed += 1
