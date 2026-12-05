@@ -32,6 +32,7 @@ def isolated(monkeypatch):
         cache.clear()
 
 
+# 通过传输层注入响应，仍走真实 URL 拼接、请求组装和响应解析流程。
 def make_client(handler):
     return importlib.import_module("kilo").build_client(
         "https://local.test/api/v1", transport=httpx.MockTransport(handler),
@@ -76,6 +77,7 @@ def test_catalog_filter_and_refresh_share_snapshot(monkeypatch):
         assert model_client.list_models(force=True)["ok"] and len(calls) == 2
 
 
+# 失败结果不能占住成功缓存，下一次显式查询应能重新访问目录。
 def test_failed_catalog_is_not_cached(monkeypatch):
     calls = []
 
@@ -89,6 +91,23 @@ def test_failed_catalog_is_not_cached(monkeypatch):
         monkeypatch.setattr(model_client, "_build_kilo_client", lambda base: client)
         assert not model_client.list_models()["ok"]
         assert model_client.list_models()["ok"] and len(calls) == 2
+
+
+# 同一次页面运行共享失败结果，用户点击刷新后才开启下一次目录查询。
+def test_home_failed_catalog_is_requested_once_per_run(monkeypatch):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(503, json={"error": {}})
+
+    with make_client(respond) as client:
+        monkeypatch.setattr(model_client, "_build_kilo_client", lambda base: client)
+        app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run()
+        assert not app.exception and app.chat_input[0].disabled
+        assert len(calls) == 1
+        next(b for b in app.sidebar.button if b.label == "刷新状态与模型").click().run()
+        assert not app.exception and len(calls) == 2
 
 
 @pytest.mark.parametrize(("ending", "error"), [
@@ -105,19 +124,19 @@ def test_direct_stream_contract(monkeypatch, ending, error):
             + (f"data: {ending}\r\n\r\n" if ending else "")).encode("utf-8")
     closed = []
 
-    class Bytes(httpx.SyncByteStream):
-        def __iter__(self):
+    class Bytes(httpx.AsyncByteStream):
+        async def __aiter__(self):
             for index in range(0, len(wire), 2):
                 yield wire[index:index + 2]
 
-        def close(self):
+        async def aclose(self):
             closed.append(True)
 
     def respond(request):
         assert request.url.path == "/api/v1/chat/completions"
         assert "authorization" not in request.headers
         body = json.loads(request.content)
-        assert body["stream"] is True and "max_tokens" not in body
+        assert body["stream"] is True and body["max_tokens"] == 2048
         assert body["messages"] == [{"role": "user", "content": "q"}]
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Bytes())
 
@@ -137,14 +156,14 @@ def test_direct_stream_contract(monkeypatch, ending, error):
 def test_response_closed_on_cancel_or_generator_close(cancel):
     stop, closed = Event(), []
 
-    class Bytes(httpx.SyncByteStream):
-        def __iter__(self):
+    class Bytes(httpx.AsyncByteStream):
+        async def __aiter__(self):
             yield b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n'
             stop.set()
             yield b': heartbeat\n\n'
             pytest.fail("取消后不应继续读下一块")
 
-        def close(self):
+        async def aclose(self):
             closed.append(True)
 
     with make_client(lambda request: httpx.Response(

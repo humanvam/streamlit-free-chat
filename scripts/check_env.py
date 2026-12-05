@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 # 逐项检查，任何一项失败都返回非零退出码。
 def main():
     print("Python", sys.version.split()[0], sys.executable)
+    # 先检查运行依赖再导入共享层，缺包时给出清单；启动应用不要求安装 pytest。
     missing = [name for name in ("streamlit", "httpx", "streamlit_feedback")
                if find_spec(name) is None]
     if missing:
@@ -23,6 +24,7 @@ def main():
     if not cfg["ok"]:
         print(cfg["msg"])
         return 1
+    # 自检强制刷新，避免把之前缓存的成功目录当成本次网络检查结果。
     state = model_client.health(force=True)
     if not state["ok"]:
         print(state["msg"])

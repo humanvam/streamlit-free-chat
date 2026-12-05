@@ -22,7 +22,7 @@ def gateway(monkeypatch):
     monkeypatch.setattr(model_client, "get_config", lambda: {
         "ok": True, "base_url": "https://local.test/api/v1", "msg": "",
     })
-    monkeypatch.setattr(model_client, "list_models", lambda **kw: {"ok": True, "rows": rows, "msg": ""})
+    monkeypatch.setattr(model_client, "list_models", lambda **kw: {"ok": True, "rows": rows, "msg": "", "ms": 4})
     monkeypatch.setattr(model_client, "health", lambda **kw: {"ok": True, "ms": 4, "msg": ""})
     monkeypatch.setattr(model_client, "get_client", lambda **kw: pytest.fail("意外请求真实客户端"))
 
@@ -162,6 +162,31 @@ def test_compare_starts_together_and_isolates_errors(gateway, monkeypatch):
     assert "503" in results["B-free"]["error"]
 
 
+# 对比超时后应先通知取消，并在函数返回前让协作式工作线程完成清理。
+def test_compare_deadline_releases_workers(gateway, monkeypatch):
+    finished = []
+
+    def stream(model, messages, *, client, stop_event):
+        try:
+            stop_event.wait(2)
+            if False:
+                yield ""
+        finally:
+            finished.append(model)
+
+    monkeypatch.setattr(model_client, "stream_chat", stream)
+    # 在真实 Streamlit 测试上下文内加载页面，避免裸执行表单污染其他用例。
+    app = AppTest.from_string(
+        "import runpy\nimport streamlit as st\n"
+        f"namespace = runpy.run_path({str(ROOT / 'pages/2_Model_Compare.py')!r})\n"
+        "st.session_state.test_results = namespace['compare'](['A', 'B'], 'q', object(), total_timeout=0.05)"
+    ).run()
+    assert not app.exception
+    results = app.session_state["test_results"]
+    assert sorted(finished) == ["A", "B"]
+    assert all(row["error"] for row in results.values())
+
+
 # 保存失败时保留待提交评分；重试成功后才真正落盘。
 def test_feedback_retry_keeps_original_model(gateway, monkeypatch, tmp_path):
     def stream(*args):
@@ -198,3 +223,73 @@ def test_feedback_log_survives_broken_tail(monkeypatch, tmp_path):
         store.append_feedback("A", str(i), "a", {"score": "👍"})
     assert [row["question"] for row in store.recent()] == [str(i) for i in range(21, 1, -1)]
     assert json.loads(log.read_bytes().splitlines()[-1])["question"] == "21"
+
+
+# 两个聊天页都应分页显示、导出完整历史，并在清空后移除分页控件。
+@pytest.mark.parametrize(("filename", "history_key"), [
+    ("app.py", "messages"), ("pages/3_Feedback.py", "fb_messages"),
+])
+def test_history_pagination_export_and_clear(gateway, monkeypatch, filename, history_key):
+    exports, feedback_keys = [], []
+    monkeypatch.setattr(st.sidebar, "download_button", lambda label, data, **kw: exports.append(data))
+    monkeypatch.setattr(streamlit_feedback, "streamlit_feedback",
+                        lambda *args, key, **kw: feedback_keys.append(key))
+    history = [message for i in range(25) for message in (
+        {"role": "user", "content": f"q{i}"},
+        {"role": "assistant", "content": f"a{i}", "model": "A-free"},
+    )]
+    app = page(filename)
+    app.session_state[history_key] = history
+    app.run()
+    assert not app.exception and len(app.chat_message) == 40
+    assert app.markdown[0].value == "q5"
+    assert json.loads(exports[-1]) == history
+    if filename != "app.py":
+        assert feedback_keys == [f"fb_0_{i}" for i in range(11, 50, 2)]
+    app.sidebar.number_input[0].set_value(2).run()
+    assert not app.exception and len(app.chat_message) == 10
+    assert app.markdown[0].value == "q0"
+    next(b for b in app.sidebar.button if b.label == "清空对话").click().run()
+    assert not app.exception and app.session_state[history_key] == []
+    assert not app.sidebar.number_input
+
+
+@pytest.mark.parametrize(("filename", "history_key"), [
+    ("app.py", "messages"), ("pages/3_Feedback.py", "fb_messages"),
+])
+def test_history_turn_limit_disables_chat_without_deleting(gateway, monkeypatch, filename, history_key):
+    # 达到 100 轮只禁止继续输入，不能为了释放容量而丢掉已保存的记录。
+    monkeypatch.setattr(streamlit_feedback, "streamlit_feedback", lambda *args, **kw: None)
+    history = [{"role": role, "content": "x"} for _ in range(100) for role in ("user", "assistant")]
+    app = page(filename)
+    app.session_state[history_key] = history
+    app.run()
+    assert not app.exception and app.chat_input[0].disabled
+    assert len(app.session_state[history_key]) == 200
+
+
+# 旧历史尚未满，但加上新问题就超限时，应提示导出而不调用模型。
+def test_history_char_limit_rejects_question_before_request(gateway, monkeypatch):
+    monkeypatch.setattr(model_client, "stream_chat", lambda *args: pytest.fail("历史已满，不应请求"))
+    app = page("app.py")
+    history = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a" * 239_998}]
+    app.session_state["messages"] = history
+    app.run()
+    app.chat_input[0].set_value("qq").run()
+    assert not app.exception and app.session_state["messages"] == history
+    assert any("导出" in w.value for w in app.warning)
+
+
+# 问题能放入、回答放不下时，旧历史保持完整，并明确告知新回答没有保存。
+def test_history_does_not_commit_answer_exceeding_capacity(gateway, monkeypatch):
+    def stream(*args):
+        yield "a" * 20
+
+    monkeypatch.setattr(model_client, "stream_chat", stream)
+    app = page("app.py")
+    history = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a" * 239_989}]
+    app.session_state["messages"] = history
+    app.run()
+    app.chat_input[0].set_value("q").run()
+    assert not app.exception and len(app.session_state["messages"]) == 2
+    assert any("未写入历史" in w.value for w in app.warning)

@@ -16,10 +16,12 @@ def main():
         print(catalog["msg"])
         return 1
     models = [r["id"] for r in catalog["rows"] if r["free"]]
+    # 指定模型必须仍在当前免费目录中，避免失效配置落到付费或未知模型。
     selected = os.getenv("SMOKE_MODEL", "").strip()
     if not models or (selected and selected not in models):
         print("没有免费候选，或 SMOKE_MODEL 不在当前免费清单中。")
         return 1
+    # 未指定时只测试首个候选，不遍历整个免费池，控制真实调用次数。
     model = selected or models[0]
     started = perf_counter()
     try:

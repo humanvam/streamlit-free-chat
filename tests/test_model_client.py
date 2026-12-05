@@ -6,6 +6,7 @@ import kilo
 import model_client
 
 
+# 隔离本机配置与目录缓存，避免测试顺序和开发环境影响结果。
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
     monkeypatch.setattr(model_client, "_read_secrets", lambda: {})
@@ -27,6 +28,7 @@ def test_config_priority_and_invalid(monkeypatch):
         model_client.get_client(required=True)
 
 
+# 不同网关地址各自缓存，切回旧地址时仍可复用对应快照。
 def test_catalog_isolates_addresses(monkeypatch):
     calls = []
     cfg = {"ok": True, "base_url": "https://a.test/v1", "msg": ""}
@@ -53,13 +55,45 @@ def test_trim_starts_at_a_question():
     assert model_client.trim_messages(history, 0) == [history[0]]
 
 
+# 缩小预算触发边界：必须整轮移除旧问答，并始终保留系统提示。
+def test_context_budget_drops_whole_turns_and_preserves_system():
+    messages = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "old"},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "new"},
+        {"role": "assistant", "content": "yes"},
+        {"role": "user", "content": "q"},
+    ]
+    assert model_client.trim_messages(messages, max_chars=8) == [messages[0], *messages[3:]]
+    assert model_client.trim_messages(messages, max_chars=7) == [messages[0], messages[-1]]
+
+
+# 最新问题本身超限时直接报错，连客户端查询也不应发生。
+def test_oversize_question_is_rejected_before_client_lookup(monkeypatch):
+    monkeypatch.setattr(model_client, "get_client", lambda **kw: pytest.fail("不应联网"))
+    with pytest.raises(model_client.ModelError, match="过长"):
+        list(model_client.stream_chat("m", [{"role": "user", "content": "x" * 24_001}]))
+
+
+# 最终请求要落实输入裁剪和默认输出限额，同时允许调用方指定输出限额。
+def test_request_applies_budget_and_output_limit():
+    messages = [{"role": "user", "content": "x" * 20_000},
+                {"role": "assistant", "content": "y" * 10_000},
+                {"role": "user", "content": "latest"}]
+    params = model_client._request("m", messages, 0.7, None)
+    assert params["messages"] == [messages[-1]]
+    assert params["max_tokens"] == 2048
+    assert model_client._request("m", messages, 0.7, 16)["max_tokens"] == 16
+
+
 # UTF-8 多字节、CRLF、一个事件的多个 data 行，以及正文中的 Unicode 行分隔符。
 def test_multiline_sse_and_unicode():
     text = '\ufeff: heartbeat\r\n\r\ndata: {"choices":\r\ndata: [{"delta":{"content":"你\u2028好"}}]}\r\n\r\ndata: [DONE]\r\n\r\n'
     wire = text.encode("utf-8")
 
-    class Bytes(httpx.SyncByteStream):
-        def __iter__(self):
+    class Bytes(httpx.AsyncByteStream):
+        async def __aiter__(self):
             for index in range(0, len(wire), 2):
                 yield wire[index:index + 2]
 

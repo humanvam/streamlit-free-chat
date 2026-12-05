@@ -9,6 +9,7 @@ import model_client
 
 st.set_page_config(page_title="文件问答", page_icon="📄")
 st.title("文件问答")
+# 字节上限控制上传大小；字符上限控制发给模型的资料正文，两者分别检查。
 MAX_BYTES = 2 * 1024 * 1024
 MAX_CHARS = 12_000
 
@@ -22,6 +23,7 @@ def decode_text(raw):
             try:
                 return raw.decode(codec), codec, False
             except UnicodeDecodeError:
+                # 已有 BOM 就沿用对应编码，用替换字符标出损坏处，不再猜其他编码。
                 return raw.decode(codec, errors="replace"), codec, True
     for codec in ("utf-8", "gb18030"):
         try:
@@ -56,9 +58,11 @@ if not text.strip():
 
 # 文件哈希和模型一起标识“这份资料”；换文件或换模型就不再显示旧答案。
 source = (sha256(raw).hexdigest(), model)
+# 表单只在点击提问时提交，输入问题或调整其他控件不会自动调用模型。
 with st.form("file_question"):
     question = st.text_input("你的问题").strip()
     submit = st.form_submit_button("提问", disabled=model is None)
+# 记录本次运行是否已显示新答案，避免随后又展示缓存的旧答案。
 answered = False
 if submit and not question:
     st.warning("请先输入问题。")
@@ -72,6 +76,7 @@ elif submit and model:
     with st.chat_message("assistant"):
         answer = chat_ui.stream_answer(model, messages, 0.3)
     if answer is not None:
+        # 只有成功结果才覆盖缓存，失败时仍可回看同一份资料的上次回答。
         st.session_state.file_answer = (source, question, answer)
         answered = True
 # 新问题失败时保留上次成功回答，方便回看。

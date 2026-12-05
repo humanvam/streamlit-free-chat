@@ -14,6 +14,9 @@ import kilo
 
 # 从上游异常文字中提取 HTTP 4xx/5xx 状态码。
 HTTP_CODE = re.compile(r"\b(?:error code|status(?: code)?|http)\s*[:=]?\s*([45]\d\d)\b", re.I)
+# 跨模型的本地文本预算，并非模型 tokenizer 的精确上下文上限。
+MAX_CONTEXT_CHARS = 24_000
+DEFAULT_MAX_TOKENS = 2048
 
 
 class ModelError(RuntimeError):
@@ -59,18 +62,19 @@ def get_config():
     return {"ok": True, "base_url": base, "msg": ""}
 
 
-# Kilo 不带 Key；目录检查和模型选择复用同一个成功快照。
+# 按地址缓存同步目录客户端，避免每次页面重跑都重新创建连接池。
 @st.cache_resource(show_spinner=False)
 def _build_kilo_client(base_url):
     return kilo.build_client(base_url)
 
 
+# 只缓存成功返回的目录快照；异常不写入缓存，后续仍可主动重试。
 @st.cache_data(ttl=300, show_spinner=False)
 def _kilo_catalog(base_url):
     return kilo.fetch_models(_build_kilo_client(base_url))
 
 
-# 页面只需要“有客户端就用”；缺少配置且 required=False 时返回 None。
+# 可选配置缺省时使用默认地址；配置无效时按 required 决定报错或返回 None。
 def get_client(*, required=False):
     cfg = get_config()
     if cfg["ok"]:
@@ -138,7 +142,7 @@ def health(force=False):
         return {"ok": False, "msg": friendly_error(exc), "ms": None}
 
 
-# 对外统一返回 {ok, rows, msg}，页面不用自己处理异常。
+# 统一返回 ok/rows/msg；成功时还带 ms/checked_at，供目录状态和选择器复用。
 def list_models(force=False):
     cfg = get_config()
     if not cfg["ok"]:
@@ -146,39 +150,57 @@ def list_models(force=False):
     try:
         if force:
             _kilo_catalog.clear(cfg["base_url"])
-        rows = _kilo_catalog(cfg["base_url"])["rows"]
-        return {"ok": True, "rows": rows, "msg": ""}
+        snapshot = _kilo_catalog(cfg["base_url"])
+        return {"ok": True, **snapshot, "msg": ""}
     except Exception as exc:
         return {"ok": False, "rows": [], "msg": friendly_error(exc)}
 
 
-# 只保留 system 和最近 max_turns 个用户轮次，避免上下文无限增长。
-def trim_messages(messages, max_turns=20):
+# 先限制轮次，再按完整轮次限制文本量；最新问题和 system 不静默截断。
+def trim_messages(messages, max_turns=20, *, max_chars=MAX_CONTEXT_CHARS):
     """一轮从 user 开始，待回答的问题也占一轮。"""
     try:
         max_turns = int(max_turns)
     except (TypeError, ValueError):
         max_turns = 20
+    # 系统提示先占用预算，不能为了保留更多旧对话而丢掉系统约束。
     system = [m for m in messages if m["role"] == "system"]
+    used = sum(len(m["content"]) for m in system)
+    if used > max_chars:
+        raise ModelError("系统提示过长，请缩短内容后重试。")
     starts = [i for i, m in enumerate(messages) if m["role"] == "user"]
     if max_turns <= 0 or not starts:
         return system
-    start = starts[max(0, len(starts) - max_turns)]
-    return system + [m for m in messages[start:] if m["role"] in {"user", "assistant"}]
+    selected = []
+    end = len(messages)
+    # 从最新轮次向前收集；每轮含 user 及其后的 assistant，不留下孤立回答。
+    for start in reversed(starts[-max_turns:]):
+        turn = [m for m in messages[start:end] if m["role"] in {"user", "assistant"}]
+        size = sum(len(m["content"]) for m in turn)
+        if used + size > max_chars:
+            if not selected:
+                raise ModelError(f"当前问题或资料过长，请缩短内容（输入预算 {max_chars} 字符，含系统提示）。")
+            # 保留连续的最近上下文，遇到放不下的旧轮次就停止向前查找。
+            break
+        selected.append(turn)
+        used += size
+        end = start
+    # 收集时是倒序，发请求前恢复原来的对话顺序；不修改页面历史。
+    return system + [m for turn in reversed(selected) for m in turn]
 
 
-# 组装 Kilo 聊天请求；可选的 max_tokens 只在传入时发送。
+# 所有页面共用输入预算；限制默认输出，为回答留出可控空间。
 def _request(model, messages, temperature, max_tokens):
     # 评分、模型归属等只供页面使用。网关接收文本消息的两个协议字段。
-    wire = [{"role": m["role"], "content": m["content"]} for m in messages]
-    params = {"model": model, "messages": wire, "temperature": temperature}
-    if max_tokens is not None:
-        params["max_tokens"] = max_tokens
+    wire = [{"role": m["role"], "content": m["content"]} for m in trim_messages(messages)]
+    params = {"model": model, "messages": wire, "temperature": temperature,
+              "max_tokens": DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens}
     return params
 
 
 # 只接受正常结束；截断、过滤、工具调用都提示用户。
 def _check_finish(reason):
+    # 中间帧通常没有 finish_reason，是否完整结束由外层结合 stop/[DONE] 判断。
     if reason in (None, "stop"):
         return
     if reason == "length":
@@ -209,11 +231,12 @@ def _sse_events(chunks, stop_event):
     """按 SSE 空行组帧。UTF-8 字符和 CRLF 都可能跨网络分块。"""
     decoder = IncrementalNewlineDecoder(getincrementaldecoder("utf-8-sig")(), translate=True)
     tail, kind, data = "", "message", []
+    # 末尾的 None 用于刷新增量解码器；未以空行闭合的数据不拼成完整事件。
     for chunk in chain(chunks, (None,)):
         if stop_event is not None and stop_event.is_set():
             return
         lines = (tail + decoder.decode(chunk or b"", final=chunk is None)).split("\n")
-        tail = lines.pop()
+        tail = lines.pop()  # 未完成的一行留到下一块，避免拆断字段名或正文。
         # 空行代表一帧结束；event 和 data 可以跨多个网络块。
         for line in lines:
             if not line:
@@ -310,19 +333,27 @@ def _stream_text(response, stop_event):
 
 
 # 流式请求：逐段返回文字，并确认收到正常结束标记。
-def stream_chat(model, messages, temperature=0.7, max_tokens=None, *, client=None, stop_event=None):
+def stream_chat(model, messages, temperature=0.7, max_tokens=None, *, client=None, stop_event=None,
+                total_timeout=120):
     if stop_event is not None and stop_event.is_set():
         return
+    # 输入过长时先报错，不必创建客户端或发出网络请求。
+    params = _request(model, messages, temperature, max_tokens)
     if client is None:
         client = get_client(required=True)
-    params = _request(model, messages, temperature, max_tokens)
-    with kilo.stream_response(client, params) as response:
-        yield from _stream_text(response, stop_event)
+    try:
+        with kilo.stream_response(client, params, stop_event=stop_event, total_timeout=total_timeout) as response:
+            yield from _stream_text(response, stop_event)
+    except kilo.RequestCancelled:
+        # 对比页按未完成的模型标记取消结果；此处只结束流，不伪造完成标记。
+        return
 
 
 # 在侧边栏渲染搜索框和模型下拉框，并记住上次选择。
-def model_selector(key, force=False):
-    result = list_models(force=force)
+def model_selector(key, force=False, *, result=None):
+    # 首页传入本次目录结果；其他页面没有现成结果时才自行查询。
+    if result is None:
+        result = list_models(force=force)
     if not result["ok"]:
         st.sidebar.error(result["msg"])
         return None

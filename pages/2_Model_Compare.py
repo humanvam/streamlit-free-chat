@@ -13,13 +13,15 @@ st.title("多模型对比")
 
 
 # 每个模型一个线程；主线程只从队列取事件，避免并发更新界面。
-def compare(models, question, client):
+def compare(models, question, client, *, total_timeout=120):
+    # 事件统一携带模型、类型、内容和耗时；stop 同时通知所有工作线程收尾。
     events = queue.Queue()
     stop = threading.Event()
 
     def worker(mid):
         start = monotonic()
         try:
+            # 客户端由主线程提前取得，工作线程不访问 Streamlit 配置或会话状态。
             stream = model_client.stream_chat(mid, [{"role": "user", "content": question}],
                                      client=client, stop_event=stop)
             with closing(stream):
@@ -43,18 +45,22 @@ def compare(models, question, client):
         buffers[mid] = []
         results[mid] = {"first": None, "total": None, "error": ""}
 
-    # pending 记录还没结束的模型；总等待时间最多 120 秒。
+    # pending 记录还没结束的模型；整体等待时限由参数控制，默认 120 秒。
     pending = set(models)
-    deadline = monotonic() + 120
+    deadline = monotonic() + total_timeout
+    workers = []
     try:
         for mid in models:
-            threading.Thread(target=worker, args=(mid,), daemon=True).start()
+            thread = threading.Thread(target=worker, args=(mid,), daemon=True)
+            thread.start()
+            workers.append(thread)
         # 主线程持续消费队列，直到所有模型结束或到达截止时间。
         while pending:
             remaining = deadline - monotonic()
             if remaining <= 0:
                 break
             try:
+                # 队列暂时没有事件也定期醒来，避免错过整体截止时间。
                 mid, kind, value, elapsed = events.get(timeout=min(0.2, remaining))
             except queue.Empty:
                 continue
@@ -76,12 +82,17 @@ def compare(models, question, client):
                 elif buffers[mid]:
                     slots[mid].markdown("".join(buffers[mid]))
     finally:
+        # 正常结束、页面中途退出或出现异常，都要通知未完成的请求取消。
         stop.set()
+        # 网络读取每 50 ms 检查取消；给所有工作线程合计 1 秒清理连接。
+        cleanup_deadline = monotonic() + 1
+        for thread in workers:
+            thread.join(timeout=max(0, cleanup_deadline - monotonic()))
     # 收尾：超时和空正文都转成可显示的错误说明。
     for mid, row in results.items():
         row["text"] = "".join(buffers[mid])
         if mid in pending:
-            row["error"] = "已达到 120 秒，页面停止等待。"
+            row["error"] = f"已达到 {total_timeout:g} 秒，页面停止等待。"
         elif not row["error"] and not row["text"].strip():
             row["error"] = "模型没有返回正文。"
     return results
@@ -110,6 +121,7 @@ if run:
         except Exception as exc:
             st.error(model_client.friendly_error(exc))
         else:
+            # 实时区域只在生成期间存在，结束后用保存的结果统一重绘，避免重复显示。
             live = st.empty()
             with live.container():
                 results = compare(models, question, client)
